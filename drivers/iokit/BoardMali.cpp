@@ -368,7 +368,7 @@ static uint32_t gMaliSnap = 0; /* HakiOS port: off */          /* B1L-0477: boot
 static uint32_t gMaliMany = 1;          /* boot-arg b2l_many: who may use kHakiosMaliSubmitMany */
 static uint32_t gMaliFairMs = 30;       /* B1L-0478: boot-args b2l_fair_ms, b2l_late_free, b2l_keep (see below) */
 static uint32_t gMaliLate = 1;
-static uint32_t gMaliKeep = 1;
+static uint32_t gMaliKeep = 2;          /* 0: off, 1: legacy unzeroed, 2: zeroed before reuse (mali-metal assumes bo_new is zero) */
 static uint32_t gMaliSnapsMade, gMaliSnapsRefreshed, gMaliSnapsKept;
 
 static void flushSurface(MiniIOSurface * s);
@@ -1069,6 +1069,28 @@ b2l_create_note(uint64_t size, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t
 	}
 }
 
+/* Zero a kept buffer before handing it back so mali-metal's fresh-BO assumption holds (objects.c:mo_bo_take). */
+static void
+zeroKept(IOMemoryDescriptor * memory, uint64_t size)
+{
+	IOBufferMemoryDescriptor * buf = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+	void * va = buf != NULL ? buf->getBytesNoCopy() : NULL;
+
+	if (va != NULL) {
+		bzero(va, (size_t) size);
+		__builtin_arm_dsb(0xf);
+		return;
+	}
+	for (uint64_t at = 0; at < size; at += PAGE_SIZE) {
+		addr64_t phys = memory->getPhysicalSegment(at, NULL, kIOMemoryMapperNone);
+		if (phys != 0) {
+			vm_offset_t kva = phystokv(phys);
+			bzero((void *) kva, PAGE_SIZE);
+			FlushPoC_DcacheRegion(kva, PAGE_SIZE);
+		}
+	}
+}
+
 /* Prepared memory's lines out of the processors' caches, by page. False if a page of it has no address. */
 static bool
 cleanPages(IOMemoryDescriptor * memory, uint64_t size)
@@ -1158,6 +1180,9 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 				bzero(&gMaliKept[best], sizeof(gMaliKept[best]));
 				gMaliKeptBytes -= k.size;
 				gMaliKeptHits++;
+				if (gMaliKeep >= 2) {
+					zeroKept(k.memory, k.size);
+				}
 				b->memory = k.memory;
 				b->flags = request->flags;
 				request->offset = b->address;
