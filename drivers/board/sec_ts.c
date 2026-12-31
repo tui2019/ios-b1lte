@@ -33,6 +33,9 @@
 #define LINE_CHECK_US   500000          /* the chip read all the same this often, to catch a line that lies */
 
 static volatile uint8_t *i2c, *alive;
+static uint32_t sec_ts_fast = 1;
+static uint32_t fast_fs1, fast_fs2, fast_fs3;
+static bool fast_timings;
 static uint32_t timeout_us = 100000;
 static uint8_t last_command;
 static unsigned transfer_logs;
@@ -82,6 +85,12 @@ reset_controller(void)
 {
 	w(0, r(0) | (1u << 31));
 	w(0, r(0) & ~(1u << 31));
+	if (fast_timings) {
+		/* HSI2C_SW_RST resets TIMING_FS1..FS3 to hardware defaults (div=255 -> ~52 kHz); reapply Fast Mode. */
+		w(0x68, fast_fs3);
+		w(0x64, fast_fs2);
+		w(0x60, fast_fs1);
+	}
 	w(0, 8);
 	w(8, 0x00ffffff);
 	w(0x40, r(0x40) | (1u << 31));
@@ -129,7 +138,12 @@ message(uint8_t *buf, unsigned n, bool read)
 			return true;
 		}
 		if (at == before || at == n) {
-			sleep_us(100);          /* (a byte takes about 25 us, and the controller holds 64) */
+			/* Short transfers (~220 us at 400 kHz) hit XNU's ~1 ms timer slack if we sleep; spin briefly first. */
+			if (now_us() - begin < 1500) {
+				spin_us(10);
+			} else {
+				sleep_us(100);
+			}
 		}
 	}
 	if (at == n && (r(0x24) & 0x80) && (read || (r(0x30) & 0x100))) {
@@ -161,6 +175,61 @@ command(uint8_t cmd, uint8_t *data, unsigned n)
 	return message(&cmd, 1, false) && message(data, n, true);
 }
 
+/*
+ * Raise HSI2C10 from hardware SW_RST default (~52 kHz, div=255 at 200 MHz IPCLK) to Exynos 9820 Fast Mode
+ * (~350-400 kHz, matching stock DT clock-frequency = 400000). Uses the exact exynos5_i2c_set_timing() FAST_SPD
+ * formula, reapplied in reset_controller() after every SW_RST, and verified immediately with a device-id read.
+ */
+static void
+try_fast_mode(const uint8_t id[5], uint64_t slow_us)
+{
+	uint32_t old_fs1 = r(0x60), old_fs2 = r(0x64), old_fs3 = r(0x68);
+	uint32_t old_div = (old_fs3 >> 16) & 0xffu;
+
+	if (!sec_ts_fast || fast_timings || old_div < 3 || slow_us < 350) {
+		return;
+	}
+	/*
+	 * command(0x22, id, 5) clocks ~76 SCL cycles (START + addr + cmd + STOP + START + addr + 5 B + STOP).
+	 * Derive actual IPCLK directly from the measured slow read, targeting <= 370 kHz (within 400 kHz Fast Mode).
+	 */
+	uint64_t scl_hz = 76000000ULL / slow_us;
+	uint64_t ipclk = scl_hz * (uint64_t)(old_div + 1u) * 15ULL;
+	uint32_t fs_div = (uint32_t)(ipclk / (360000ULL * 15ULL));
+
+	if (fs_div < 2u) {
+		fs_div = 2u;
+	}
+	if (fs_div >= old_div || fs_div > 0xffu) {
+		return;
+	}
+	uint32_t ipclk_mhz = (uint32_t)(ipclk / 1000000ULL);
+	uint32_t tscl_h = (9u * ipclk_mhz) / ((fs_div + 1u) * 10u);
+	uint32_t tscl_h_reg = (tscl_h < 8u ? (0xffu << tscl_h) : 0u) & 0xffu;
+	uint32_t tstart_hd = tscl_h > 0u ? tscl_h - 1u : 0u;
+	uint32_t tstart_hd_reg = (tstart_hd < 8u ? (0xffu << tstart_hd) : 0u) & 0xffu;
+
+	fast_fs3 = (old_fs3 & ~0x00ff0000u) | (fs_div << 16);
+	fast_fs2 = (old_fs2 & ~0x000000ffu) | tscl_h_reg;
+	fast_fs1 = (old_fs1 & ~0x00ff0000u) | (tstart_hd_reg << 16);
+	fast_timings = true;
+
+	uint8_t check[5] = {0};
+	uint64_t t0 = now_us();
+	bool ok = command(0x22, check, sizeof(check)) && memcmp(id, check, sizeof(check)) == 0;
+	uint64_t fast_us = now_us() - t0;
+
+	if (!ok) {
+		fast_timings = false;
+		reset_controller();
+		hakios_say("sec_ts: fast mode check failed, restored default timings 0x%x 0x%x 0x%x\n", r(0x60), r(0x64), r(0x68));
+		return;
+	}
+	hakios_say("sec_ts: fast mode ~%llu kHz (est ipclk %u MHz, div %u -> %u): id read %llu -> %llu us, timings 0x%x 0x%x 0x%x\n",
+	    ipclk / ((uint64_t)(fs_div + 1u) * 15ULL) / 1000ULL, ipclk_mhz, old_div, fs_div, slow_us, fast_us,
+	    r(0x60), r(0x64), r(0x68));
+}
+
 /* B2LInput::initializeTouch: read the chip's state, then clear its events, set its functions, start sensing. */
 static bool
 start_chip(void)
@@ -173,7 +242,9 @@ start_chip(void)
 	timeout_us = 100000;
 	if (r(0x60) && r(0x64)) {
 		stage = "device-id";
+		uint64_t t0 = now_us();
 		if (command(0x22, id, sizeof(id))) {
+			try_fast_mode(id, now_us() - t0);
 			stage = "integrity";
 			if (command(0x21, &integrity, 1)) {
 				stage = "boot-status";
@@ -237,6 +308,17 @@ event(const uint8_t *e)
 	}
 }
 
+static bool
+any_finger_down(void)
+{
+	for (unsigned id = 1; id < FINGERS; id++) {
+		if (finger[id].down) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 release_all(void)
 {
@@ -279,7 +361,7 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 		uint64_t now = now_us();
 
 		if (!low && line_agrees >= LINE_PROVED && now - last_read < LINE_CHECK_US) {
-			sleep_ms(4);
+			sleep_ms(any_finger_down() ? 1 : 4);
 			continue;
 		}
 		last_read = now;
@@ -321,7 +403,10 @@ sec_ts_thread(__unused void *arg, __unused wait_result_t wr)
 			attempts = 0;
 			ready = false;
 		}
-		sleep_ms(line_agrees >= LINE_PROVED ? 4 : 10);
+		if ((*(volatile uint32_t *)(alive + GPA1_DAT) & 1) == 0 && ok && events[0][0]) {
+			continue;       /* more events already pending on the attention line */
+		}
+		sleep_ms(line_agrees >= LINE_PROVED ? (any_finger_down() ? 1 : 4) : 10);
 	}
 }
 
@@ -340,10 +425,11 @@ hakios_sec_ts_init(void)
 	if (b == NULL || b->name == NULL || strcmp(b->name, "beyond1lte") != 0) {
 		return;
 	}
+	(void)PE_parse_boot_argn("sec_ts_fast", &sec_ts_fast, sizeof(sec_ts_fast));
 	i2c = (volatile uint8_t *)ml_io_map(HSI2C_PHYS, 0x1000);
 	alive = (volatile uint8_t *)ml_io_map(ALIVE_PHYS, 0x1000);
-	hakios_say("sec_ts: HSI2C at 0x%llx, slave address 0x%x, timings 0x%x 0x%x\n", HSI2C_PHYS, r(0x70) >> 10 & 0x3ff,
-	    r(0x60), r(0x64));
+	hakios_say("sec_ts: HSI2C at 0x%llx, slave address 0x%x, timings 0x%x 0x%x 0x%x\n",
+	    HSI2C_PHYS, r(0x70) >> 10 & 0x3ff, r(0x60), r(0x64), r(0x68));
 	if (kernel_thread_start(sec_ts_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "s10-touch");
 		thread_deallocate(thread);
