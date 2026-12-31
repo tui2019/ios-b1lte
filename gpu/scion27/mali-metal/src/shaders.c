@@ -459,3 +459,96 @@ mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const st
    }
    return true;
 }
+
+static bool
+lower_ubo_copy_ssbo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_ssbo_address &&
+       intr->intrinsic != nir_intrinsic_get_ssbo_size)
+      return false;
+   const unsigned index = nir_src_as_uint(intr->src[0]);
+   const bool address = intr->intrinsic == nir_intrinsic_load_ssbo_address;
+   const unsigned offset = 16u * index + (address ? 0u : 8u);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = nir_load_ubo(b, 1, address ? 64 : 32, nir_imm_int(b, 0), nir_imm_int(b, offset),
+                             .align_mul = 16, .align_offset = offset % 16, .range_base = 0, .range = 32);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+/* Built-in compute kernel that copies an unaligned GPU-backed constant buffer into a 16-byte-aligned pass-pool slot
+ * on the GPU (zero-padding to a 16-byte multiple). UBO 0 holds two 16-byte records: {src_gpu, src_bytes, 0} and
+ * {dst_gpu, dst_bytes, 0}. Running the copy on the GPU preserves writes from earlier GPU passes/command buffers
+ * (such as QuartzCore's APL dimming compute -> fragment chain) and supports private (unmapped) buffers. */
+bool
+mm_compile_ubo_copy(struct mm_device *dev, struct mm_shader *out)
+{
+   const uint64_t gpu_id = dev->gpu->gpu_id;
+   const unsigned arch = pan_arch(gpu_id);
+   const nir_shader_compiler_options *options = pan_get_nir_shader_compiler_options(arch, MESA_SHADER_COMPUTE, false);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "mm_cs_ubo_copy");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ubos = 1;
+   b.shader->info.num_ssbos = 2;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *src_n = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 8),
+                                 .align_mul = 16, .align_offset = 8, .range_base = 0, .range = 32);
+   nir_def *dst_n = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 24),
+                                 .align_mul = 16, .align_offset = 8, .range_base = 0, .range = 32);
+   nir_push_if(&b, nir_ult(&b, gid, dst_n));
+   {
+      nir_push_if(&b, nir_ult(&b, gid, src_n));
+      {
+         nir_def *v = nir_load_ssbo(&b, 1, 8, nir_imm_int(&b, 0), gid,
+                                    .access = ACCESS_NON_WRITEABLE, .align_mul = 1, .align_offset = 0);
+         nir_store_ssbo(&b, v, nir_imm_int(&b, 1), gid,
+                        .write_mask = 1, .align_mul = 1, .align_offset = 0);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_store_ssbo(&b, nir_imm_intN_t(&b, 0, 8), nir_imm_int(&b, 1), gid,
+                        .write_mask = 1, .align_mul = 1, .align_offset = 0);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_shader *nir = b.shader;
+   memset(out, 0, sizeof(*out));
+   out->const_ubo = -1;
+   out->table_ubo = -1;
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   NIR_PASS(_, nir, nir_lower_ssbo, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_ubo_copy_ssbo, nir_metadata_control_flow, NULL);
+   nir->info.num_ssbos = 0;
+
+   struct pan_compile_inputs inputs = {.gpu_id = gpu_id};
+   pan_preprocess_nir(nir, gpu_id);
+   pan_postprocess_nir(nir, &inputs, &out->info);
+
+   struct util_dynarray binary;
+   util_dynarray_init(&binary, NULL);
+   pan_shader_compile(nir, &inputs, &binary, &out->info);
+   ralloc_free(nir);
+
+   if (binary.size == 0) {
+      util_dynarray_fini(&binary);
+      mm_set_error("mali-metal: the Bifrost compiler gave no code for ubo_copy");
+      return false;
+   }
+
+   out->code = mm_code_upload(dev, binary.data, binary.size);
+   out->code_size = binary.size;
+   util_dynarray_fini(&binary);
+   if (!out->code)
+      return false;
+
+   pan_pack(&out->rsd, RENDERER_STATE, cfg) {
+      pan_shader_prepare_rsd(&out->info, out->code, &cfg);
+   }
+   return true;
+}

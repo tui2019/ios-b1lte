@@ -134,6 +134,12 @@ struct mm_device {
    struct hash_table_u64 *entries;
    unsigned entry_hits;
    unsigned ro_hits;     /* entries found in the image's read-only directory (src/air.c mm_cache_ro_dir) */
+   /* Built-in compute shader that aligns unaligned GPU-backed constant buffers on the GPU (src/shaders.c,
+    * src/encoder.c mm_ubo_copy_gpu): compiled lazily on first use under tables_lock. */
+   bool ubo_copy_ready;
+   uint64_t ubo_copy_rsd;
+   uint64_t ubo_copy_tsd;
+   uint64_t ubo_copy_push;
 };
 
 /* Words of driver-reserved FAU (push uniforms) at the start of every vertex shader: viewport scale (0..2) and
@@ -331,6 +337,7 @@ bool mm_nir_join_ubo_loads(struct nir_shader *);
 bool mm_compile_builtin(struct mm_device *dev, enum mm_builtin_shader which, const struct pan_varying_layout *vs_layout,
                         struct pan_varying_layout *vs_layout_out, const struct mm_pipeline_desc *desc,
                         struct mm_shader *out);
+bool mm_compile_ubo_copy(struct mm_device *dev, struct mm_shader *out);
 /* src/air.c: a vertex function (vs_fn: its fragment function, or NULL -- what it reads without perspective), or a
  * fragment function against its vertex function's layout and names */
 bool mm_compile_air(struct mm_device *dev, const struct mm_air_function *fn, const struct mm_air_function *vs_fn,

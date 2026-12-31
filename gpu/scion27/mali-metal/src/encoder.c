@@ -3048,6 +3048,109 @@ mm_ubo_copy(struct mm_pass *pass, const struct mm_buffer_binding *b, uint32_t bo
    return c.gpu;
 }
 
+static bool
+mm_ubo_copy_ensure(struct mm_device *dev)
+{
+   if (__atomic_load_n(&dev->ubo_copy_ready, __ATOMIC_ACQUIRE))
+      return true;
+   pthread_mutex_lock(&dev->tables_lock);
+   if (dev->ubo_copy_ready) {
+      pthread_mutex_unlock(&dev->tables_lock);
+      return true;
+   }
+   struct mm_shader sh;
+   if (!mm_compile_ubo_copy(dev, &sh)) {
+      pthread_mutex_unlock(&dev->tables_lock);
+      return false;
+   }
+   if (sh.info.tls_size) {
+      mm_set_error("mali-metal: internal ubo_copy shader unexpectedly needs %u B TLS", sh.info.tls_size);
+      pthread_mutex_unlock(&dev->tables_lock);
+      return false;
+   }
+   struct pan_ptr rsd = pan_pool_alloc_desc(&dev->state.base, RENDERER_STATE);
+   struct pan_ptr tsd = pan_pool_alloc_desc(&dev->state.base, LOCAL_STORAGE);
+   if (!rsd.cpu || !tsd.cpu) {
+      pthread_mutex_unlock(&dev->tables_lock);
+      return false;
+   }
+   memcpy(rsd.cpu, &sh.rsd, pan_size(RENDERER_STATE));
+   struct pan_tls_info tls = {0};
+   GENX(pan_emit_tls)(&tls, tsd.cpu);
+   uint64_t push = 0;
+   if (sh.info.fau.count) {
+      const unsigned words = ALIGN_POT(sh.info.fau.count, 2);
+      struct pan_ptr p = pan_pool_alloc_aligned(&dev->state.base, words * 4, 16);
+      if (!p.cpu) {
+         pthread_mutex_unlock(&dev->tables_lock);
+         return false;
+      }
+      uint32_t *w = p.cpu;
+      memset(w, 0, words * 4);
+      pan_fau_foreach_imm(&sh.info.fau, i)
+         w[i] = sh.info.fau.words[i].constant;
+      push = p.gpu;
+   }
+   dev->ubo_copy_rsd = rsd.gpu;
+   dev->ubo_copy_tsd = tsd.gpu;
+   dev->ubo_copy_push = push;
+   __atomic_store_n(&dev->ubo_copy_ready, true, __ATOMIC_RELEASE);
+   pthread_mutex_unlock(&dev->tables_lock);
+   return true;
+}
+
+/* Copies an unaligned GPU-backed constant buffer (b->gpu & 15 != 0) into a 16-byte-aligned pass-pool slot on the
+ * GPU via a tiny compute job in pass->vtc_jc. Unlike CPU mm_ubo_copy, this sees writes from earlier GPU passes or
+ * in-flight command buffers, avoids CPU reads from write-combined memory, and works for unmapped private buffers. */
+static uint64_t
+mm_ubo_copy_gpu(struct mm_pass *pass, const struct mm_buffer_binding *b, uint32_t bound, uint32_t *size, bool barrier)
+{
+   struct mm_device *dev = pass->dev;
+   if (!mm_ubo_copy_ensure(dev))
+      return 0;
+   uint32_t n = *size;
+   if (bound && bound < n)
+      n = bound;
+   else if (!bound)
+      pass->stats.ubo_unbounded++;
+   const uint32_t aligned = ALIGN_POT(MAX2(n, 1u), 16);
+   struct pan_pool *pool = &pass->pool.base;
+   struct pan_ptr c = pan_pool_alloc_aligned(pool, aligned, 16);
+   struct pan_ptr a = pan_pool_alloc_aligned(pool, 32, 16);
+   struct pan_ptr ubo = pan_pool_alloc_desc(pool, UNIFORM_BUFFER);
+   struct pan_ptr job = pan_pool_alloc_desc(pool, COMPUTE_JOB);
+   if (!c.cpu || !a.cpu || !ubo.cpu || !job.cpu)
+      return 0;
+   const uint32_t args[8] = {
+      (uint32_t)b->gpu, (uint32_t)(b->gpu >> 32), n, 0,
+      (uint32_t)c.gpu,  (uint32_t)(c.gpu >> 32),  aligned, 0,
+   };
+   memcpy(a.cpu, args, sizeof(args));
+   struct mali_uniform_buffer_packed *ub = ubo.cpu;
+   pan_pack(ub, UNIFORM_BUFFER, cfg) {
+      cfg.entries = 2;
+      cfg.pointer = a.gpu;
+   }
+   const uint32_t groups = DIV_ROUND_UP(aligned, 64);
+   pan_pack_work_groups_compute(pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), groups, 1, 1, 64, 1, 1, false,
+                                false);
+   pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
+      cfg.job_task_split = util_logbase2_ceil(64 + 1) + util_logbase2_ceil(1 + 1) + util_logbase2_ceil(1 + 1);
+   }
+   pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
+      cfg.state = dev->ubo_copy_rsd;
+      cfg.thread_storage = dev->ubo_copy_tsd;
+      cfg.uniform_buffers = ubo.gpu;
+      cfg.push_uniforms = dev->ubo_copy_push;
+   }
+   pan_jc_add_job(&pass->vtc_jc, MALI_JOB_TYPE_COMPUTE, barrier, false, 0, 0, &job, false);
+   pass->jobs++;
+   pass->stats.ubo_copies++;
+   pass->stats.ubo_copy_bytes += n;
+   *size = n;
+   return c.gpu;
+}
+
 /* An experiment's draw left out (mm_sw), counted and said once a pipeline-and-reason. */
 static bool
 mm_switch_skips(struct mm_pass *pass, const struct mm_pipeline *p, const struct mm_draw *d)
@@ -3406,8 +3509,10 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
     * sysval UBO: ours are pushed). The compiler pushes none of them (no pushable_ubos), so every load reads the table.
     * Bytes the GPU cannot read in place (setBytes:, or an offset off 16 bytes) are copied into the pass. */
    uint64_t ubos[2] = {0};
-   /* P6: what the GPU reads in place of each constant buffer (mm_pass_use below); a copied one it does not read */
-   uint32_t ubo_in_place[2] = {0}, ubo_gpu_read[2][MM_MAX_BUFFERS];
+   /* P6: what the GPU reads in place of each constant buffer (mm_pass_use below); a CPU-copied one it does not read,
+    * while a GPU-copied one (ubo_vtc_read) is read in vtc_jc and must be both cache-synced and tracked for MM_EARLY. */
+   uint32_t ubo_in_place[2] = {0}, ubo_vtc_read[2] = {0}, ubo_gpu_read[2][MM_MAX_BUFFERS];
+   bool vs_ubo_copied = false;
    for (unsigned stage = 0; stage < 2; stage++) {
       const struct pan_shader_info *info = stage ? &p->fs.info : &p->vs.info;
       if (!info->ubo_count)
@@ -3499,13 +3604,23 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
          }
          uint32_t size = mm_ubo_size(sh, stage ? "fragment" : "vertex", i, b->size);
          uint64_t addr = b->gpu;
-         if (!addr || (addr & 15)) {
+         if (!addr) {
             if (!b->cpu) {
-               mm_set_error("mali-metal: not supported: constant buffer %u at an address off 16 bytes, not mapped", i);
+               mm_set_error("mali-metal: not supported: constant buffer %u has neither GPU nor CPU pointer", i);
                return false;
             }
             if (!(addr = mm_ubo_copy(pass, b, sh->ubo_read[i], &size)))
                return false;
+         } else if (addr & 15) {
+            if (!(addr = mm_ubo_copy_gpu(pass, b, sh->ubo_read[i], &size, pass->vs_any)))
+               return false;
+            if (i < MM_MAX_BUFFERS) {
+               ubo_in_place[stage] |= 1u << i;
+               ubo_vtc_read[stage] |= 1u << i;
+               ubo_gpu_read[stage][i] = size;
+            }
+            if (!stage)
+               vs_ubo_copied = true;
          } else if (i < MM_MAX_BUFFERS) {
             ubo_in_place[stage] |= 1u << i;
             ubo_gpu_read[stage][i] = sh->ubo_read[i] ? MIN2(size, sh->ubo_read[i]) : size;
@@ -3618,7 +3733,7 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
    }
 
    const unsigned vertex_index =
-      pan_jc_add_job(&pass->vtc_jc, MALI_JOB_TYPE_VERTEX, false, false, 0, 0, &vertex, false);
+      pan_jc_add_job(&pass->vtc_jc, MALI_JOB_TYPE_VERTEX, vs_ubo_copied, false, 0, 0, &vertex, false);
    if (!mm_sw.no_tiler) /* MM_NO_TILER: the vertex jobs alone (an experiment: nothing is drawn) */
       pan_jc_add_job(&pass->vtc_jc, MALI_JOB_TYPE_TILER, false, false, vertex_index, 0, &tiler, false);
    if (pass->dbg_draws && pass->dbg_draws <= ARRAY_SIZE(pass->dbg_tiler_job)) {
@@ -3690,7 +3805,7 @@ mm_pass_draw(struct mm_pass *pass, const struct mm_draw *d)
             size = size > lo ? size - lo : 0;
          }
          if (size)
-            (s ? mm_pass_use : mm_pass_vs_use)(
+            (s && !((ubo_vtc_read[s] >> i) & 1) ? mm_pass_use : mm_pass_vs_use)(
                pass, d->buffers[s][i].gpu + lo, size, sh->info.writes_global && device,
                device ? (s ? MM_USE_FS_DEVICE : MM_USE_VS_DEVICE) : (s ? MM_USE_FS_CONSTANT : MM_USE_VS_CONSTANT), i);
       }
@@ -4298,13 +4413,15 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
             }
             size = mm_ubo_size(&k->cs, "kernel", i, b->size);
             addr = b->gpu;
-            if (!addr || (addr & 15)) {
+            if (!addr) {
                if (!b->cpu) {
-                  mm_set_error("mali-metal: not supported: constant buffer %u at an address off 16 bytes, not "
-                               "mapped", i);
+                  mm_set_error("mali-metal: not supported: constant buffer %u has neither GPU nor CPU pointer", i);
                   return false;
                }
                if (!(addr = mm_ubo_copy(pass, b, k->cs.ubo_read[i], &size)))
+                  return false;
+            } else if (addr & 15) {
+               if (!(addr = mm_ubo_copy_gpu(pass, b, k->cs.ubo_read[i], &size, true)))
                   return false;
             }
          }
