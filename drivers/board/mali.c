@@ -2539,7 +2539,7 @@ mali_wake(unsigned who)
 #define DIRECT_HANG_MS  3000
 #define DIRECT_GRACE_MS 100             /* before a reset: what the job of the other slot gets to end by itself */
 #define SLOT_ENDS(slot) ((1u << (slot)) | (1u << ((slot) + 16)))        /* over, failed */
-static uint32_t mali_direct;
+static uint32_t mali_direct = 2;
 static bool direct_failed, direct_recovering;
 static bool worker_watches;             /* the worker sleeps DIRECT_LOOK_MS at most: no need to wake it for a start */
 
@@ -3555,7 +3555,7 @@ s10_gov2_level(const uint32_t *rate, uint32_t n, uint32_t cap, uint32_t lv, uint
  * (hakios_interface_moving): a frame's jobs are over long before a look of 30 ms is 70 % busy, and the G3D drew the
  * start of every gesture at 100 MHz of its 650. sysctl kern.hakios.s10_gov_move, for an A/B in one boot.
  */
-static uint32_t s10_gov_move = 0x8;
+static uint32_t s10_gov_move = 0xe;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, s10_gov_move, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &s10_gov_move, 0,
     "groups held at their fastest level while the interface moves: 1 A55, 2 A75, 4 M4, 8 G3D");
 extern bool hakios_interface_moving(void);     /* board/cpufreq.c */
@@ -3741,7 +3741,7 @@ static void
 s10_dvfs(void)
 {
 	static const char *const name[3] = { "A55", "A75", "M4" };
-	uint32_t which = 0, khz[3] = { 1456000, 2210000, 2080000 }, gpu_below = 650001;
+	uint32_t which = 0, khz[3] = { 1456000, 2210000, 2080000 }, gpu_below = 702001;
 	struct s10_acpm a = { 0 };
 	int e;
 
